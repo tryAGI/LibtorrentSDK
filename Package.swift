@@ -27,8 +27,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "LibtorrentNative",
-            url: "https://github.com/tryAGI/LibtorrentSDK/releases/download/v0.2.13/LibtorrentNative.xcframework.zip",
-            checksum: "945768d36ba7521b02dc24905760d85f929ad8c896ac21f87c85b46f9c2b581c"
+            url: "https://github.com/tryAGI/LibtorrentSDK/releases/download/native-v0.2.14-e21beeb/LibtorrentNative.xcframework.zip",
+            checksum: "481c3e4f73a53ed25e35713c54d8922fac062f7de8c0470cdbcc2d690efb627a"
         ),
         .binaryTarget(
             name: "OpenSSL",

@@ -20,7 +20,7 @@ validation remains enabled.
 ## Usage
 
 ```swift
-.package(url: "https://github.com/tryAGI/LibtorrentSDK", exact: "0.2.12")
+.package(url: "https://github.com/tryAGI/LibtorrentSDK", exact: "0.2.14")
 ```
 
 Use `LibtorrentRateLimits` on `LibtorrentJobInput` to constrain native
