@@ -73,6 +73,58 @@ import XCTest
             )
         }
 
+        func testPlaybackDemandReturnsOnlyNativeVerifiedPrefix() async throws {
+            let session = try NativeLibtorrentSession(library: NativeABISmokeLibrary.make(rangeDemand: { _, json, output in
+                guard let json, let output,
+                      let object = try? JSONSerialization.jsonObject(with: Data(String(cString: json).utf8)) as? [String: Any],
+                      object["jobId"] is String, object["streamId"] is String else { return -1 }
+                if object["action"] as? String == "release" {
+                    output.pointee = 0
+                    return 0
+                }
+                guard object["action"] as? String == "read", object["fileIndex"] as? Int == 2,
+                      object["offset"] as? Int == 4096, object["byteCount"] as? Int == 8192 else { return -1 }
+                output.pointee = 1024
+                return 0
+            }))
+            let jobId = UUID()
+            let streamId = UUID()
+            let demand = LibtorrentReadDemand(jobId: jobId, streamId: streamId, fileIndex: 2,
+                                              offset: 4096, byteCount: 8192)
+            let verified = try await session.demandRead(demand)
+            XCTAssertEqual(verified, 1024)
+            try await session.releaseReadDemand(jobId: jobId, streamId: streamId)
+        }
+
+        func testPlaybackDemandRejectsInvalidOrOverreportedRange() async throws {
+            let session = try NativeLibtorrentSession(library: NativeABISmokeLibrary.make(rangeDemand: { _, _, output in
+                output?.pointee = 9999
+                return 0
+            }))
+            let jobId = UUID()
+            let streamId = UUID()
+            let invalid = LibtorrentReadDemand(jobId: jobId, streamId: streamId, fileIndex: 0,
+                                               offset: Int64.max, byteCount: 1)
+            XCTAssertFalse(invalid.isValid)
+            do {
+                _ = try await session.demandRead(invalid)
+                XCTFail("An invalid range was accepted.")
+            } catch {}
+            let demand = LibtorrentReadDemand(jobId: jobId, streamId: streamId, fileIndex: 0,
+                                              offset: 0, byteCount: 100)
+            do {
+                _ = try await session.demandRead(demand)
+                XCTFail("The native response exceeded the requested range.")
+            } catch {}
+            let legacy = try NativeLibtorrentSession(library: NativeABISmokeLibrary.make())
+            do {
+                _ = try await legacy.demandRead(demand)
+                XCTFail("A legacy binary must not claim verified availability.")
+            } catch LibtorrentRuntimeError.missingNativeSymbol(let symbol) {
+                XCTAssertEqual(symbol, "tryagi_libtorrent_job_range_demand")
+            }
+        }
+
         func testNativeSessionForwardsControlRequests() async throws {
             let session = try NativeLibtorrentSession(library: NativeABISmokeLibrary.make())
             let jobId = UUID()
@@ -113,12 +165,13 @@ import XCTest
     }
 
     private enum NativeABISmokeLibrary {
-        static func make() -> NativeLibtorrentLibrary {
+        static func make(rangeDemand: NativeLibtorrentLibrary.NativeRangeDemand? = nil) -> NativeLibtorrentLibrary {
             NativeLibtorrentLibrary(
                 create: create,
                 destroy: destroy,
                 start: start,
                 applySelection: applySelection,
+                rangeDemand: rangeDemand,
                 updateRateLimits: updateRateLimits,
                 reannounce: reannounce,
                 refreshPeers: refreshPeers,

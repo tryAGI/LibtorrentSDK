@@ -1,4 +1,5 @@
 #include "LibtorrentNative.h"
+#include "VerifiedReadWindow.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 
@@ -103,6 +104,9 @@ struct JobState {
         std::optional<std::chrono::steady_clock::time_point> last_dht_reply_at;
         std::optional<int> last_dht_reply_peer_count;
     } swarm_events;
+    std::string range_stream_id;
+    std::vector<int> range_deadline_pieces;
+    std::chrono::steady_clock::time_point range_expires_at{};
 };
 
 struct PortMappingEvent {
@@ -778,6 +782,17 @@ bool apply_file_selection(lt::torrent_handle &handle, const FileSelection &selec
     return true;
 }
 
+void clear_range_demand(JobState &job) {
+    if (job.handle.is_valid()) {
+        for (const int piece : job.range_deadline_pieces) {
+            job.handle.reset_piece_deadline(lt::piece_index_t{piece});
+        }
+    }
+    job.range_stream_id.clear();
+    job.range_deadline_pieces.clear();
+    job.range_expires_at = {};
+}
+
 bool apply_pending_selection(lt::torrent_handle &handle, JobState &state) {
     if (!state.pending_selection.has_value()) {
         return true;
@@ -942,9 +957,89 @@ public:
         if (iterator == jobs_.end()) {
             return fail("selection request references an unknown jobId");
         }
+        clear_range_demand(iterator->second);
         iterator->second.pending_selection = selection;
         apply_pending_selection(iterator->second.handle, iterator->second);
         return 0;
+    }
+
+    int range_demand(const char *json, std::int64_t *verified_bytes) {
+        if (verified_bytes == nullptr) return fail("range demand requires an output pointer");
+        *verified_bytes = 0;
+        try {
+            const std::string request = json == nullptr ? "" : json;
+            const auto job_id = parse_job_id(json);
+            const auto stream_id = extract_json_string(request, "streamId").value_or("");
+            const auto action = extract_json_string(request, "action").value_or("");
+            if (job_id.empty() || stream_id.empty() || stream_id.size() > 64) {
+                return fail("range demand requires job and stream identities");
+            }
+
+            std::lock_guard<std::mutex> guard(lock_);
+            // This path already holds the session mutex.
+            const auto reject = [&](const char *reason) { last_error_ = reason; return -1; };
+            auto iterator = jobs_.find(job_id);
+            if (iterator == jobs_.end()) return reject("range demand references an unknown job");
+            auto &job = iterator->second;
+            if (!job.handle.is_valid()) return reject("range demand references an invalid handle");
+            const auto now = std::chrono::steady_clock::now();
+            if (!job.range_stream_id.empty() && job.range_expires_at <= now) {
+                clear_range_demand(job);
+            }
+            if (action == "release") {
+                if (job.range_stream_id == stream_id) clear_range_demand(job);
+                return 0;
+            }
+            if (action != "read") return reject("unknown range demand action");
+            if (!job.range_stream_id.empty() && job.range_stream_id != stream_id) {
+                return reject("another playback stream owns this torrent's demand window");
+            }
+            if (job.pending_selection.has_value()) return reject("file selection is pending");
+            const auto index = extract_json_int(request, "fileIndex");
+            const auto offset = extract_json_int(request, "offset");
+            const auto length = extract_json_int(request, "byteCount");
+            const auto info = job.handle.torrent_file();
+            if (!info || !index || !offset || !length || *index < 0 || *index >= info->num_files()) {
+                return reject("range demand requires an exact file and byte window");
+            }
+            const auto file = lt::file_index_t{static_cast<int>(*index)};
+            const auto &files = info->files();
+            if (files.pad_file_at(file) || job.handle.file_priority(file) == lt::dont_download) {
+                return reject("range demand file is not selected media");
+            }
+            const auto window = tryagi::torrent::read_window(
+                files.file_offset(file), files.file_size(file), *offset, *length,
+                info->piece_length(), info->num_pieces()
+            );
+            if (!window) return reject("invalid or oversized range demand");
+            const auto status = job.handle.status();
+            if (status.state == lt::torrent_status::checking_files ||
+                status.state == lt::torrent_status::checking_resume_data) {
+                return 0;
+            }
+            const auto availability = tryagi::torrent::inspect_read_window(*window, [&](int piece) {
+                // Unlike a finished alert, have_piece also requires the bytes to be written to disk.
+                return job.handle.have_piece(lt::piece_index_t{piece});
+            });
+            for (const int piece : job.range_deadline_pieces) {
+                if (std::find(availability.missing.begin(), availability.missing.end(), piece) == availability.missing.end()) {
+                    job.handle.reset_piece_deadline(lt::piece_index_t{piece});
+                }
+            }
+            for (std::size_t rank = 0; rank < availability.missing.size(); ++rank) {
+                const auto piece = availability.missing[rank];
+                if (std::find(job.range_deadline_pieces.begin(), job.range_deadline_pieces.end(), piece) == job.range_deadline_pieces.end()) {
+                    job.handle.set_piece_deadline(lt::piece_index_t{piece}, static_cast<int>(rank) * 150);
+                }
+            }
+            job.range_stream_id = stream_id;
+            job.range_deadline_pieces = availability.missing;
+            job.range_expires_at = now + std::chrono::seconds(30);
+            *verified_bytes = availability.verified_prefix;
+            return 0;
+        } catch (const std::exception &error) {
+            return fail(error.what());
+        }
     }
 
     int update_rate_limits(const char *json) {
@@ -1355,6 +1450,9 @@ private:
                 std::lock_guard<std::mutex> guard(lock_);
                 for (auto &entry : jobs_) {
                     apply_pending_selection(entry.second.handle, entry.second);
+                    if (!entry.second.range_stream_id.empty() && entry.second.range_expires_at <= std::chrono::steady_clock::now()) {
+                        clear_range_demand(entry.second);
+                    }
                     snapshot.emplace_back(entry.first, entry.second.handle);
                 }
             }
@@ -1448,6 +1546,11 @@ int tryagi_libtorrent_job_start(void *session, const char *json) {
 int tryagi_libtorrent_job_apply_selection(void *session, const char *json) {
     auto *native_session = as_session(session);
     return native_session == nullptr ? -1 : native_session->apply_selection(json);
+}
+
+int tryagi_libtorrent_job_range_demand(void *session, const char *json, int64_t *verified_bytes) {
+    auto *native_session = as_session(session);
+    return native_session == nullptr ? -1 : native_session->range_demand(json, verified_bytes);
 }
 
 int tryagi_libtorrent_job_update_rate_limits(void *session, const char *json) {

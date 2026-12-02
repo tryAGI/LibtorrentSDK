@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -15,6 +17,7 @@ int tryagi_libtorrent_session_create(
 void tryagi_libtorrent_session_destroy(void *session);
 int tryagi_libtorrent_job_start(void *session, const char *json);
 int tryagi_libtorrent_job_apply_selection(void *session, const char *json);
+int tryagi_libtorrent_job_range_demand(void *session, const char *json, int64_t *verified_bytes);
 int tryagi_libtorrent_job_update_rate_limits(void *session, const char *json);
 int tryagi_libtorrent_job_reannounce(void *session, const char *json);
 int tryagi_libtorrent_job_refresh_peers(void *session, const char *json);

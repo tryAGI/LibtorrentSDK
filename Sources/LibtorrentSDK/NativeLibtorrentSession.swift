@@ -5,7 +5,7 @@ import Foundation
 
     // The native function table is immutable after initialization. Mutable Swift
     // state is limited to event handlers and is protected by stateLock.
-    public final class NativeLibtorrentSession: @unchecked Sendable, LibtorrentSession {
+    public final class NativeLibtorrentSession: @unchecked Sendable, LibtorrentPlaybackSession {
         private let library: NativeLibtorrentLibrary
         private let handle: OpaquePointer
         private let eventBridge: NativeLibtorrentEventBridge
@@ -68,6 +68,37 @@ import Foundation
                 request: NativeLibtorrentSelectionRequest(jobId: jobId, selection: selection),
                 command: library.applySelection
             )
+        }
+
+        public func demandRead(_ demand: LibtorrentReadDemand) async throws -> Int64 {
+            guard demand.isValid else {
+                throw LibtorrentRuntimeError.invalidNativeEvent("Invalid playback read window.")
+            }
+            let request = NativeLibtorrentRangeRequest(action: "read", jobId: demand.jobId,
+                streamId: demand.streamId, fileIndex: demand.fileIndex, offset: demand.offset,
+                byteCount: demand.byteCount)
+            let verified = try performRange(request)
+            guard (0...Int64(demand.byteCount)).contains(verified) else {
+                throw LibtorrentRuntimeError.invalidNativeEvent("Native playback range exceeds its request.")
+            }
+            return verified
+        }
+
+        public func releaseReadDemand(jobId: UUID, streamId: UUID) async throws {
+            let request = NativeLibtorrentRangeRequest(action: "release", jobId: jobId,
+                streamId: streamId, fileIndex: nil, offset: nil, byteCount: nil)
+            _ = try performRange(request)
+        }
+
+        private func performRange(_ request: NativeLibtorrentRangeRequest) throws -> Int64 {
+            guard let command = library.rangeDemand else {
+                throw LibtorrentRuntimeError.missingNativeSymbol("tryagi_libtorrent_job_range_demand")
+            }
+            let json = try Self.encode(request)
+            var verified: Int64 = 0
+            let code = json.withCString { command(handle, $0, &verified) }
+            guard code == 0 else { throw nativeError(operation: "range_demand", code: code) }
+            return verified
         }
 
         public func updateRateLimits(jobId: UUID, rateLimits: LibtorrentRateLimits) async throws {
@@ -212,12 +243,14 @@ import Foundation
         ) -> Int32
         public typealias NativeDestroy = @convention(c) (OpaquePointer?) -> Void
         public typealias NativeJSONCommand = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?) -> Int32
+        public typealias NativeRangeDemand = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?, UnsafeMutablePointer<Int64>?) -> Int32
         public typealias NativeLastError = @convention(c) (OpaquePointer?) -> UnsafePointer<CChar>?
 
         let create: NativeCreate
         let destroy: NativeDestroy
         let start: NativeJSONCommand
         let applySelection: NativeJSONCommand
+        let rangeDemand: NativeRangeDemand?
         let updateRateLimits: NativeJSONCommand?
         let reannounce: NativeJSONCommand?
         let refreshPeers: NativeJSONCommand?
@@ -234,6 +267,7 @@ import Foundation
             destroy: @escaping NativeDestroy,
             start: @escaping NativeJSONCommand,
             applySelection: @escaping NativeJSONCommand,
+            rangeDemand: NativeRangeDemand? = nil,
             updateRateLimits: NativeJSONCommand? = nil,
             reannounce: NativeJSONCommand? = nil,
             refreshPeers: NativeJSONCommand? = nil,
@@ -248,6 +282,7 @@ import Foundation
             self.destroy = destroy
             self.start = start
             self.applySelection = applySelection
+            self.rangeDemand = rangeDemand
             self.updateRateLimits = updateRateLimits
             self.reannounce = reannounce
             self.refreshPeers = refreshPeers
@@ -320,6 +355,11 @@ import Foundation
                 from: dynamicLibraryHandle,
                 missingSymbols: &missingSymbols,
                 as: NativeJSONCommand.self
+            )
+            self.rangeDemand = Self.loadOptionalSymbol(
+                "tryagi_libtorrent_job_range_demand",
+                from: dynamicLibraryHandle,
+                as: NativeRangeDemand.self
             )
             self.updateRateLimits = Self.loadOptionalSymbol(
                 "tryagi_libtorrent_job_update_rate_limits",
@@ -415,6 +455,15 @@ import Foundation
     private struct NativeLibtorrentSelectionRequest: Encodable {
         let jobId: UUID
         let selection: LibtorrentFileSelection
+    }
+
+    private struct NativeLibtorrentRangeRequest: Encodable {
+        let action: String
+        let jobId: UUID
+        let streamId: UUID
+        let fileIndex: Int?
+        let offset: Int64?
+        let byteCount: Int?
     }
 
     private struct NativeLibtorrentRateLimitsRequest: Encodable {

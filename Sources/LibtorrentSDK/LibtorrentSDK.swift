@@ -351,6 +351,36 @@ public protocol LibtorrentSession: Sendable {
     func cancel(jobId: UUID) async throws
 }
 
+/// A source-local playback window. No media bytes are returned by the native control call.
+public struct LibtorrentReadDemand: Sendable, Codable, Equatable {
+    public static let maximumByteCount = 1024 * 1024
+    public let jobId: UUID
+    public let streamId: UUID
+    public let fileIndex: Int
+    public let offset: Int64
+    public let byteCount: Int
+
+    public init(jobId: UUID, streamId: UUID, fileIndex: Int, offset: Int64, byteCount: Int) {
+        self.jobId = jobId
+        self.streamId = streamId
+        self.fileIndex = fileIndex
+        self.offset = offset
+        self.byteCount = byteCount
+    }
+
+    public var isValid: Bool {
+        fileIndex >= 0 && offset >= 0 && (1...Self.maximumByteCount).contains(byteCount) &&
+            offset <= Int64.max - Int64(byteCount)
+    }
+}
+
+/// One active, expiring demand window per torrent. The caller owns the playback lifetime and
+/// must check it around every file read; only the returned contiguous prefix is readable.
+public protocol LibtorrentPlaybackSession: LibtorrentSession {
+    func demandRead(_ demand: LibtorrentReadDemand) async throws -> Int64
+    func releaseReadDemand(jobId: UUID, streamId: UUID) async throws
+}
+
 public enum LibtorrentSessionFactory {
     public static func makeDefault() -> any LibtorrentSession {
         #if canImport(Darwin)

@@ -43,6 +43,30 @@ peer scarcity from discovery or connectivity failures. It intentionally omits
 peer and DHT addresses or identifiers, tracker paths/queries/credentials,
 tracker messages, external addresses, and mapped external ports.
 
+## Source-local progressive playback
+
+`LibtorrentPlaybackSession.demandRead` accepts the exact torrent job, file index,
+playback stream UUID and file-relative byte window (maximum 1 MiB). It returns
+only the contiguous prefix confirmed by libtorrent as downloaded and written
+to disk, never the aggregate file progress. Missing pieces get time-critical
+deadlines; a subsequent window replaces the old window rather than raising the
+priority of the entire torrent.
+
+The selected file must belong to the active job. One playback stream owns the
+demand window for a job at a time; release it with `releaseReadDemand` on
+stop. Idle windows expire after 30 seconds, and selection changes clear them.
+A legacy native framework without the new ABI symbol fails closed. The caller
+must own the playback lifetime, serialize demand/seek requests, recheck it
+around every file read, and never read beyond the returned verified prefix.
+This API does not guarantee that a container has enough metadata to decode or
+that iOS can continue serving a suspended app.
+
+The native window geometry is tested without a network or framework build:
+```sh
+clang++ -std=c++17 -Wall -Wextra -Werror NativeBridge/tests/VerifiedReadWindowTests.cpp -o /tmp/libtorrent-read-window-tests
+/tmp/libtorrent-read-window-tests
+```
+
 ## Refreshing LibtorrentNative.xcframework
 
 Use the manual **Release XCFramework** GitHub Actions workflow for normal binary
